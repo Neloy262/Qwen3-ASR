@@ -24,8 +24,7 @@ import librosa
 import torch
 from datasets import load_dataset
 from qwen_asr import Qwen3ASRModel
-from transformers import (GenerationConfig, Trainer, TrainerCallback,
-                          TrainingArguments)
+from transformers import GenerationConfig, Trainer, TrainerCallback, TrainingArguments
 
 
 def patch_outer_forward(model):
@@ -235,7 +234,7 @@ def parse_args():
     # Resume
     p.add_argument("--resume_from", type=str, default="")
     p.add_argument("--resume", type=int, default=0)
-
+    p.add_argument("--report_to", type=str, default="none")
     return p.parse_args()
 
 
@@ -243,7 +242,9 @@ def main():
     args_cli = parse_args()
 
     if not args_cli.train_file:
-        raise ValueError("TRAIN_FILE is required (json/jsonl). Needs fields: audio, text, optional prompt")
+        raise ValueError(
+            "TRAIN_FILE is required (json/jsonl). Needs fields: audio, text, optional prompt"
+        )
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8
     asr_wrapper = Qwen3ASRModel.from_pretrained(
@@ -272,7 +273,9 @@ def main():
         if drop:
             ds[split] = ds[split].remove_columns(drop)
 
-    collator = DataCollatorForQwen3ASRFinetuning(processor=processor, sampling_rate=args_cli.sr)
+    collator = DataCollatorForQwen3ASRFinetuning(
+        processor=processor, sampling_rate=args_cli.sr
+    )
 
     training_args = TrainingArguments(
         output_dir=args_cli.output_dir,
@@ -286,7 +289,9 @@ def main():
         dataloader_num_workers=args_cli.num_workers,
         dataloader_pin_memory=(args_cli.pin_memory == 1),
         dataloader_persistent_workers=(args_cli.persistent_workers == 1),
-        dataloader_prefetch_factor=args_cli.prefetch_factor if args_cli.num_workers > 0 else None,
+        dataloader_prefetch_factor=args_cli.prefetch_factor
+        if args_cli.num_workers > 0
+        else None,
         save_strategy=args_cli.save_strategy,
         save_steps=args_cli.save_steps,
         save_total_limit=args_cli.save_total_limit,
@@ -298,7 +303,7 @@ def main():
         fp16=not use_bf16,
         ddp_find_unused_parameters=False,
         remove_unused_columns=False,
-        report_to="none",
+        report_to=args_cli.report_to,
     )
 
     trainer = CastFloatInputsTrainer(
@@ -308,7 +313,9 @@ def main():
         eval_dataset=ds.get("validation", None),
         data_collator=collator,
         tokenizer=processor.tokenizer,
-        callbacks=[MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)],
+        callbacks=[
+            MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)
+        ],
     )
 
     resume_from = (args_cli.resume_from or "").strip()
