@@ -4,10 +4,10 @@ This script fine-tunes **Qwen3-ASR** using JSONL audio-text pairs. It supports m
 
 ### 1) Setup
 
-First, please install the two Python packages `qwen-asr` and `datasets` using the command below.
+First, install the training, ASR evaluation, and Comet packages:
 
 ```bash
-pip install -U qwen-asr datasets
+pip install -U qwen-asr datasets evaluate jiwer comet_ml
 ```
 
 Then, to reduce GPU memory usage and speed up training, it is recommended to install FlashAttention 2.
@@ -55,13 +55,16 @@ Note:
 python qwen3_asr_sft.py \
   --model_path Qwen/Qwen3-ASR-1.7B \
   --train_file ./train.jsonl \
+  --eval_file ./eval.jsonl \
   --output_dir ./qwen3-asr-finetuning-out \
   --batch_size 32 \
   --grad_acc 4 \
   --lr 2e-5 \
   --epochs 1 \
   --save_steps 200 \
-  --save_total_limit 5
+  --save_total_limit 5 \
+  --eval_batch_size 8 \
+  --eval_max_new_tokens 512
 ```
 
 Checkpoints will be written to:
@@ -121,6 +124,36 @@ results = model.transcribe(
 print(results[0].language)
 print(results[0].text)
 ```
+
+### 7) WER/CER evaluation and Comet ML
+
+When `--eval_file` is provided, validation reports normalized word error rate
+(`eval_wer`) and character error rate (`eval_cer`) as percentages. The script
+lowercases and removes punctuation before scoring, following the Hugging Face
+[ASR evaluation guide](https://huggingface.co/learn/audio-course/en/chapter5/evaluation).
+Lower values are better, and WER can exceed 100%.
+
+Generated WER/CER evaluation is intended for the single-process training command.
+
+To report the training and evaluation metrics to Comet, configure the Comet SDK
+and pass `--report_to comet_ml`:
+
+```bash
+export COMET_API_KEY="your-api-key"
+export COMET_PROJECT_NAME="qwen3-asr-finetuning"
+# Optional: export COMET_WORKSPACE="your-workspace"
+
+python qwen3_asr_sft.py \
+  --train_file ./train.jsonl \
+  --eval_file ./eval.jsonl \
+  --output_dir ./qwen3-asr-finetuning-out \
+  --eval_batch_size 8 \
+  --eval_max_new_tokens 512 \
+  --report_to comet_ml
+```
+
+The evaluation batch size controls transcript generation and can be reduced if
+evaluation runs out of GPU memory.
 
 ### One-click shell script example
 

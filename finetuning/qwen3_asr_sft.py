@@ -20,11 +20,13 @@ import shutil
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import evaluate
 import librosa
 import torch
 from datasets import load_dataset
 from qwen_asr import Qwen3ASRModel
 from transformers import GenerationConfig, Trainer, TrainerCallback, TrainingArguments
+from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 
 def patch_outer_forward(model):
@@ -163,6 +165,103 @@ class CastFloatInputsTrainer(Trainer):
         return inputs
 
 
+def extract_asr_text(target: str) -> str:
+    marker = "<asr_text>"
+    return target.split(marker, 1)[1] if marker in target else target
+
+
+class ASRMetricTrainer(CastFloatInputsTrainer):
+    def __init__(
+        self,
+        *args,
+        asr_wrapper: Qwen3ASRModel,
+        generation_batch_size: int,
+        eval_max_new_tokens: int,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.asr_wrapper = asr_wrapper
+        self.generation_batch_size = generation_batch_size
+        self.asr_wrapper.max_inference_batch_size = generation_batch_size
+        self.asr_wrapper.max_new_tokens = eval_max_new_tokens
+        self.normalizer = BasicTextNormalizer()
+        self.wer_metric = None
+        self.cer_metric = None
+        self.last_asr_metric_step = None
+
+    def _compute_asr_metrics(self, dataset, metric_key_prefix: str):
+        predictions = []
+        references = []
+        was_training = self.model.training
+
+        try:
+            self.model.eval()
+            for start in range(0, len(dataset), self.generation_batch_size):
+                batch = dataset[start : start + self.generation_batch_size]
+                results = self.asr_wrapper.transcribe(
+                    audio=batch["audio"],
+                    context=[prompt or "" for prompt in batch["prompt"]],
+                )
+                predictions.extend(result.text for result in results)
+                references.extend(extract_asr_text(target) for target in batch["target"])
+        finally:
+            if was_training:
+                self.model.train()
+
+        normalized_pairs = [
+            (self.normalizer(prediction).strip(), self.normalizer(reference).strip())
+            for prediction, reference in zip(predictions, references)
+        ]
+        normalized_pairs = [pair for pair in normalized_pairs if pair[1]]
+        if not normalized_pairs:
+            print(
+                "[eval] WER/CER skipped because all references are empty after "
+                "normalization."
+            )
+            return {}
+
+        normalized_predictions, normalized_references = zip(*normalized_pairs)
+        if self.wer_metric is None:
+            self.wer_metric = evaluate.load("wer")
+        if self.cer_metric is None:
+            self.cer_metric = evaluate.load("cer")
+
+        return {
+            f"{metric_key_prefix}_wer": 100.0
+            * self.wer_metric.compute(
+                predictions=list(normalized_predictions),
+                references=list(normalized_references),
+            ),
+            f"{metric_key_prefix}_cer": 100.0
+            * self.cer_metric.compute(
+                predictions=list(normalized_predictions),
+                references=list(normalized_references),
+            ),
+        }
+
+    def evaluate(
+        self,
+        eval_dataset=None,
+        ignore_keys=None,
+        metric_key_prefix: str = "eval",
+    ):
+        metrics = super().evaluate(
+            eval_dataset=eval_dataset,
+            ignore_keys=ignore_keys,
+            metric_key_prefix=metric_key_prefix,
+        )
+        dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
+        if dataset is None:
+            return metrics
+
+        asr_metrics = self._compute_asr_metrics(dataset, metric_key_prefix)
+        metrics.update(asr_metrics)
+        if asr_metrics:
+            self.log(asr_metrics)
+        self.last_asr_metric_step = self.state.global_step
+        return metrics
+
+
 def copy_required_hf_files_for_qwen_asr(src_dir: str, dst_dir: str):
     os.makedirs(dst_dir, exist_ok=True)
     required = [
@@ -220,6 +319,10 @@ def parse_args():
     p.add_argument("--lr_scheduler_type", type=str, default="linear")
     p.add_argument("--warmup_ratio", type=float, default=0.02)
 
+    # Evaluation
+    p.add_argument("--eval_batch_size", type=int, default=8)
+    p.add_argument("--eval_max_new_tokens", type=int, default=512)
+
     # DataLoader
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--pin_memory", type=int, default=1)
@@ -240,6 +343,11 @@ def parse_args():
 
 def main():
     args_cli = parse_args()
+
+    if args_cli.eval_batch_size <= 0:
+        raise ValueError("--eval_batch_size must be greater than zero")
+    if args_cli.eval_max_new_tokens <= 0:
+        raise ValueError("--eval_max_new_tokens must be greater than zero")
 
     if not args_cli.train_file:
         raise ValueError(
@@ -280,6 +388,7 @@ def main():
     training_args = TrainingArguments(
         output_dir=args_cli.output_dir,
         per_device_train_batch_size=args_cli.batch_size,
+        per_device_eval_batch_size=args_cli.eval_batch_size,
         gradient_accumulation_steps=args_cli.grad_acc,
         learning_rate=args_cli.lr,
         num_train_epochs=args_cli.epochs,
@@ -306,7 +415,7 @@ def main():
         report_to=args_cli.report_to,
     )
 
-    trainer = CastFloatInputsTrainer(
+    trainer = ASRMetricTrainer(
         model=model,
         args=training_args,
         train_dataset=ds["train"],
@@ -316,6 +425,9 @@ def main():
         callbacks=[
             MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)
         ],
+        asr_wrapper=asr_wrapper,
+        generation_batch_size=args_cli.eval_batch_size,
+        eval_max_new_tokens=args_cli.eval_max_new_tokens,
     )
 
     resume_from = (args_cli.resume_from or "").strip()
@@ -328,6 +440,9 @@ def main():
         trainer.train(resume_from_checkpoint=resume_from)
     else:
         trainer.train()
+
+    if args_cli.eval_file and trainer.last_asr_metric_step != trainer.state.global_step:
+        trainer.evaluate()
 
 
 if __name__ == "__main__":
