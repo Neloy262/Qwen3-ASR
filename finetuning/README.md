@@ -65,7 +65,7 @@ python qwen3_asr_sft.py \
   --save_total_limit 5 \
   --eval_batch_size 8 \
   --eval_max_new_tokens 512 \
-  --eval_metric_sample_size 256
+  --eval_metric_sample_size 50
 ```
 
 Checkpoints will be written to:
@@ -130,14 +130,10 @@ print(results[0].text)
 
 When `--eval_file` is provided, validation reports normalized word error rate
 (`eval_wer`) and character error rate (`eval_cer`) as percentages. By default,
-periodic validation computes generated WER/CER on a deterministic sample of 256
-validation examples to keep checkpoint evaluation fast. Validation loss still
-runs on the full validation set.
-
-Set `--eval_metric_sample_size 0` to restore full-validation WER/CER on every
-periodic evaluation. When sampled periodic metrics are used,
-`--full_eval_metrics_at_end 1` also computes full final metrics as
-`eval_full_wer` and `eval_full_cer` after training.
+periodic validation computes generated WER/CER on a fresh random sample of up to
+50 validation examples to keep checkpoint evaluation fast. Generated WER/CER is
+never computed on the full validation set. Validation loss still runs on the
+full validation set.
 
 The script lowercases and removes punctuation before scoring, following the
 Hugging Face
@@ -160,13 +156,13 @@ python qwen3_asr_sft.py \
   --output_dir ./qwen3-asr-finetuning-out \
   --eval_batch_size 8 \
   --eval_max_new_tokens 512 \
-  --eval_metric_sample_size 256 \
+  --eval_metric_sample_size 50 \
   --report_to comet_ml
 ```
 
 The evaluation batch size controls transcript generation and can be reduced if
-evaluation runs out of GPU memory. The sampled metric subset is selected with
-`--eval_metric_seed 42` by default.
+evaluation runs out of GPU memory. The random metric subset sequence is seeded
+with `--eval_metric_seed 42` by default.
 
 ### One-click shell script example
 

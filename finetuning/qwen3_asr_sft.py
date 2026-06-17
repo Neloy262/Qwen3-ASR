@@ -189,20 +189,22 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
         self.asr_wrapper.max_new_tokens = eval_max_new_tokens
         self.eval_metric_sample_size = eval_metric_sample_size
         self.eval_metric_seed = eval_metric_seed
+        self.eval_metric_rng = random.Random(eval_metric_seed)
         self.normalizer = BasicTextNormalizer()
         self.wer_metric = None
         self.cer_metric = None
         self.last_asr_metric_step = None
 
     def _select_asr_metric_dataset(self, dataset):
-        if (
-            self.eval_metric_sample_size == 0
-            or len(dataset) <= self.eval_metric_sample_size
-        ):
-            return dataset
+        if len(dataset) <= 1:
+            print(
+                "[eval] WER/CER skipped because validation has too few rows "
+                "to sample without using the full set."
+            )
+            return None
 
-        rng = random.Random(self.eval_metric_seed)
-        indices = sorted(rng.sample(range(len(dataset)), self.eval_metric_sample_size))
+        sample_size = min(self.eval_metric_sample_size, len(dataset) - 1)
+        indices = sorted(self.eval_metric_rng.sample(range(len(dataset)), sample_size))
         return dataset.select(indices)
 
     def _compute_asr_metrics(self, dataset, metric_key_prefix: str):
@@ -273,22 +275,16 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
             return metrics
 
         dataset = self._select_asr_metric_dataset(dataset)
+        if dataset is None:
+            self.last_asr_metric_step = self.state.global_step
+            return metrics
+
         asr_metrics = self._compute_asr_metrics(dataset, metric_key_prefix)
         metrics.update(asr_metrics)
         if asr_metrics:
             self.log(asr_metrics)
         self.last_asr_metric_step = self.state.global_step
         return metrics
-
-    def evaluate_full_asr_metrics(self, metric_key_prefix: str = "eval_full"):
-        dataset = self.eval_dataset
-        if dataset is None:
-            return {}
-
-        asr_metrics = self._compute_asr_metrics(dataset, metric_key_prefix)
-        if asr_metrics:
-            self.log(asr_metrics)
-        return asr_metrics
 
 
 def copy_required_hf_files_for_qwen_asr(src_dir: str, dst_dir: str):
@@ -356,8 +352,8 @@ def parse_args():
         type=int,
         default=50,
         help=(
-            "Validation examples to transcribe for periodic WER/CER. "
-            "0 uses the full validation set."
+            "Maximum validation examples to transcribe for each periodic "
+            "WER/CER calculation."
         ),
     )
     p.add_argument(
@@ -365,15 +361,6 @@ def parse_args():
         type=int,
         default=42,
         help="Seed used to choose the periodic WER/CER validation subset.",
-    )
-    p.add_argument(
-        "--full_eval_metrics_at_end",
-        type=int,
-        default=1,
-        help=(
-            "Whether to compute full validation WER/CER after training when "
-            "using sampled periodic metrics."
-        ),
     )
 
     # DataLoader
@@ -401,10 +388,8 @@ def main():
         raise ValueError("--eval_batch_size must be greater than zero")
     if args_cli.eval_max_new_tokens <= 0:
         raise ValueError("--eval_max_new_tokens must be greater than zero")
-    if args_cli.eval_metric_sample_size < 0:
-        raise ValueError("--eval_metric_sample_size must be zero or greater")
-    if args_cli.full_eval_metrics_at_end not in (0, 1):
-        raise ValueError("--full_eval_metrics_at_end must be 0 or 1")
+    if args_cli.eval_metric_sample_size <= 0:
+        raise ValueError("--eval_metric_sample_size must be greater than zero")
 
     if not args_cli.train_file:
         raise ValueError(
@@ -503,11 +488,6 @@ def main():
     if args_cli.eval_file:
         if trainer.last_asr_metric_step != trainer.state.global_step:
             trainer.evaluate()
-        if (
-            args_cli.full_eval_metrics_at_end == 1
-            and args_cli.eval_metric_sample_size != 0
-        ):
-            trainer.evaluate_full_asr_metrics()
 
 
 if __name__ == "__main__":
