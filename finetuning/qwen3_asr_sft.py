@@ -15,6 +15,7 @@
 # limitations under the License.
 import argparse
 import os
+import random
 import re
 import shutil
 from dataclasses import dataclass
@@ -177,6 +178,8 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
         asr_wrapper: Qwen3ASRModel,
         generation_batch_size: int,
         eval_max_new_tokens: int,
+        eval_metric_sample_size: int,
+        eval_metric_seed: int,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -184,10 +187,23 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
         self.generation_batch_size = generation_batch_size
         self.asr_wrapper.max_inference_batch_size = generation_batch_size
         self.asr_wrapper.max_new_tokens = eval_max_new_tokens
+        self.eval_metric_sample_size = eval_metric_sample_size
+        self.eval_metric_seed = eval_metric_seed
         self.normalizer = BasicTextNormalizer()
         self.wer_metric = None
         self.cer_metric = None
         self.last_asr_metric_step = None
+
+    def _select_asr_metric_dataset(self, dataset):
+        if (
+            self.eval_metric_sample_size == 0
+            or len(dataset) <= self.eval_metric_sample_size
+        ):
+            return dataset
+
+        rng = random.Random(self.eval_metric_seed)
+        indices = sorted(rng.sample(range(len(dataset)), self.eval_metric_sample_size))
+        return dataset.select(indices)
 
     def _compute_asr_metrics(self, dataset, metric_key_prefix: str):
         predictions = []
@@ -203,7 +219,9 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
                     context=[prompt or "" for prompt in batch["prompt"]],
                 )
                 predictions.extend(result.text for result in results)
-                references.extend(extract_asr_text(target) for target in batch["target"])
+                references.extend(
+                    extract_asr_text(target) for target in batch["target"]
+                )
         finally:
             if was_training:
                 self.model.train()
@@ -254,12 +272,23 @@ class ASRMetricTrainer(CastFloatInputsTrainer):
         if dataset is None:
             return metrics
 
+        dataset = self._select_asr_metric_dataset(dataset)
         asr_metrics = self._compute_asr_metrics(dataset, metric_key_prefix)
         metrics.update(asr_metrics)
         if asr_metrics:
             self.log(asr_metrics)
         self.last_asr_metric_step = self.state.global_step
         return metrics
+
+    def evaluate_full_asr_metrics(self, metric_key_prefix: str = "eval_full"):
+        dataset = self.eval_dataset
+        if dataset is None:
+            return {}
+
+        asr_metrics = self._compute_asr_metrics(dataset, metric_key_prefix)
+        if asr_metrics:
+            self.log(asr_metrics)
+        return asr_metrics
 
 
 def copy_required_hf_files_for_qwen_asr(src_dir: str, dst_dir: str):
@@ -322,6 +351,30 @@ def parse_args():
     # Evaluation
     p.add_argument("--eval_batch_size", type=int, default=8)
     p.add_argument("--eval_max_new_tokens", type=int, default=512)
+    p.add_argument(
+        "--eval_metric_sample_size",
+        type=int,
+        default=50,
+        help=(
+            "Validation examples to transcribe for periodic WER/CER. "
+            "0 uses the full validation set."
+        ),
+    )
+    p.add_argument(
+        "--eval_metric_seed",
+        type=int,
+        default=42,
+        help="Seed used to choose the periodic WER/CER validation subset.",
+    )
+    p.add_argument(
+        "--full_eval_metrics_at_end",
+        type=int,
+        default=1,
+        help=(
+            "Whether to compute full validation WER/CER after training when "
+            "using sampled periodic metrics."
+        ),
+    )
 
     # DataLoader
     p.add_argument("--num_workers", type=int, default=4)
@@ -348,6 +401,10 @@ def main():
         raise ValueError("--eval_batch_size must be greater than zero")
     if args_cli.eval_max_new_tokens <= 0:
         raise ValueError("--eval_max_new_tokens must be greater than zero")
+    if args_cli.eval_metric_sample_size < 0:
+        raise ValueError("--eval_metric_sample_size must be zero or greater")
+    if args_cli.full_eval_metrics_at_end not in (0, 1):
+        raise ValueError("--full_eval_metrics_at_end must be 0 or 1")
 
     if not args_cli.train_file:
         raise ValueError(
@@ -428,6 +485,8 @@ def main():
         asr_wrapper=asr_wrapper,
         generation_batch_size=args_cli.eval_batch_size,
         eval_max_new_tokens=args_cli.eval_max_new_tokens,
+        eval_metric_sample_size=args_cli.eval_metric_sample_size,
+        eval_metric_seed=args_cli.eval_metric_seed,
     )
 
     resume_from = (args_cli.resume_from or "").strip()
@@ -441,8 +500,14 @@ def main():
     else:
         trainer.train()
 
-    if args_cli.eval_file and trainer.last_asr_metric_step != trainer.state.global_step:
-        trainer.evaluate()
+    if args_cli.eval_file:
+        if trainer.last_asr_metric_step != trainer.state.global_step:
+            trainer.evaluate()
+        if (
+            args_cli.full_eval_metrics_at_end == 1
+            and args_cli.eval_metric_sample_size != 0
+        ):
+            trainer.evaluate_full_asr_metrics()
 
 
 if __name__ == "__main__":
