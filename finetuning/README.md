@@ -4,10 +4,17 @@ This script fine-tunes **Qwen3-ASR** using JSONL audio-text pairs. It supports m
 
 ### 1) Setup
 
-First, install the training, ASR evaluation, and Comet packages:
+First, install the training, ASR evaluation, PEFT, and Comet packages:
 
 ```bash
-pip install -U qwen-asr datasets evaluate jiwer comet_ml
+pip install -U qwen-asr datasets evaluate jiwer peft comet_ml
+```
+
+If you install this repository from source, you can also use the finetuning
+extra:
+
+```bash
+pip install -e ".[finetune]"
 ```
 
 Then, to reduce GPU memory usage and speed up training, it is recommended to install FlashAttention 2.
@@ -71,7 +78,33 @@ python qwen3_asr_sft.py \
 Checkpoints will be written to:
 - `./qwen3-asr-finetuning-out/checkpoint-<global_step>`
 
-### 4) Fine-tune (multi GPU with torchrun)
+### 4) Fine-tune with PEFT LoRA
+
+Pass `--use_peft 1` to train text-decoder LoRA adapters while keeping the base
+model frozen:
+
+```bash
+python qwen3_asr_sft.py \
+  --model_path Qwen/Qwen3-ASR-1.7B \
+  --train_file ./train.jsonl \
+  --eval_file ./eval.jsonl \
+  --output_dir ./qwen3-asr-lora-out \
+  --use_peft 1 \
+  --lora_r 16 \
+  --lora_alpha 32 \
+  --lora_dropout 0.05 \
+  --batch_size 32 \
+  --grad_acc 4 \
+  --lr 1e-4 \
+  --epochs 1 \
+  --save_steps 200
+```
+
+PEFT checkpoints are adapter-only and will contain files such as
+`adapter_config.json` and adapter weights. Load them with the base model as
+shown in the inference section below.
+
+### 5) Fine-tune (multi GPU with torchrun)
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -86,7 +119,7 @@ torchrun --nproc_per_node=2 qwen3_asr_sft.py \
   --save_steps 200
 ```
 
-### 5) Resume training
+### 6) Resume training
 
 Option A: explicitly set a checkpoint path:
 
@@ -106,7 +139,9 @@ python qwen3_asr_sft.py \
   --resume 1
 ```
 
-### 6) Quick inference test
+### 7) Quick inference test
+
+For full fine-tuning checkpoints, load the checkpoint directly:
 
 ```python
 import torch
@@ -126,7 +161,33 @@ print(results[0].language)
 print(results[0].text)
 ```
 
-### 7) WER/CER evaluation and Comet ML
+For PEFT LoRA checkpoints, load the base model first and then attach the
+adapter:
+
+```python
+import torch
+from peft import PeftModel
+from qwen_asr import Qwen3ASRModel
+
+model = Qwen3ASRModel.from_pretrained(
+    "Qwen/Qwen3-ASR-1.7B",
+    dtype=torch.bfloat16,
+    device_map="cuda:0",
+)
+model.model = PeftModel.from_pretrained(
+    model.model,
+    "qwen3-asr-lora-out/checkpoint-200",
+)
+
+results = model.transcribe(
+    audio="https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen3-ASR-Repo/asr_en.wav",
+)
+
+print(results[0].language)
+print(results[0].text)
+```
+
+### 8) WER/CER evaluation and Comet ML
 
 When `--eval_file` is provided, validation reports normalized word error rate
 (`eval_wer`) and character error rate (`eval_cer`) as percentages. By default,

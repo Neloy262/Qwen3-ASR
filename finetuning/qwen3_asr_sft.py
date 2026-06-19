@@ -30,6 +30,17 @@ from transformers import GenerationConfig, Trainer, TrainerCallback, TrainingArg
 from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
 
+TEXT_LORA_MODULE_SUFFIXES = {
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+}
+
+
 def patch_outer_forward(model):
     cls = model.__class__
     if getattr(cls, "_forward_patched", False):
@@ -164,6 +175,49 @@ class CastFloatInputsTrainer(Trainer):
                 if torch.is_tensor(v) and v.is_floating_point():
                     inputs[k] = v.to(dtype=model_dtype)
         return inputs
+
+
+def find_text_lora_target_modules(model) -> List[str]:
+    targets = []
+    for name, module in model.named_modules():
+        if not name.startswith("thinker.model.layers."):
+            continue
+        suffix = name.rsplit(".", 1)[-1]
+        if suffix in TEXT_LORA_MODULE_SUFFIXES and isinstance(module, torch.nn.Linear):
+            targets.append(name)
+    return sorted(targets)
+
+
+def apply_text_lora(model, args_cli, process_index: int):
+    try:
+        from peft import LoraConfig, TaskType, get_peft_model
+    except ImportError as exc:
+        raise ImportError(
+            "PEFT fine-tuning requires the `peft` package. Install it with "
+            "`pip install -U peft` or the project's finetuning extra."
+        ) from exc
+
+    target_modules = find_text_lora_target_modules(model)
+    if not target_modules:
+        raise RuntimeError(
+            "No text LoRA target modules found under `thinker.model.layers.*`. "
+            "Expected decoder Linear modules named one of: "
+            f"{', '.join(sorted(TEXT_LORA_MODULE_SUFFIXES))}."
+        )
+
+    peft_config = LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        r=args_cli.lora_r,
+        lora_alpha=args_cli.lora_alpha,
+        lora_dropout=args_cli.lora_dropout,
+        bias=args_cli.lora_bias,
+        target_modules=target_modules,
+    )
+    model = get_peft_model(model, peft_config)
+    if process_index == 0:
+        print(f"[peft] enabled text LoRA on {len(target_modules)} modules")
+        model.print_trainable_parameters()
+    return model
 
 
 def extract_asr_text(target: str) -> str:
@@ -344,6 +398,13 @@ def parse_args():
     p.add_argument("--lr_scheduler_type", type=str, default="linear")
     p.add_argument("--warmup_ratio", type=float, default=0.02)
 
+    # PEFT / LoRA
+    p.add_argument("--use_peft", type=int, default=1)
+    p.add_argument("--lora_r", type=int, default=16)
+    p.add_argument("--lora_alpha", type=int, default=32)
+    p.add_argument("--lora_dropout", type=float, default=0.05)
+    p.add_argument("--lora_bias", type=str, default="none")
+
     # Evaluation
     p.add_argument("--eval_batch_size", type=int, default=8)
     p.add_argument("--eval_max_new_tokens", type=int, default=512)
@@ -390,6 +451,16 @@ def main():
         raise ValueError("--eval_max_new_tokens must be greater than zero")
     if args_cli.eval_metric_sample_size <= 0:
         raise ValueError("--eval_metric_sample_size must be greater than zero")
+    if args_cli.use_peft not in (0, 1):
+        raise ValueError("--use_peft must be 0 or 1")
+    if args_cli.lora_r <= 0:
+        raise ValueError("--lora_r must be greater than zero")
+    if args_cli.lora_alpha <= 0:
+        raise ValueError("--lora_alpha must be greater than zero")
+    if not 0 <= args_cli.lora_dropout < 1:
+        raise ValueError("--lora_dropout must be in [0, 1)")
+    if args_cli.lora_bias not in ("none", "all", "lora_only"):
+        raise ValueError("--lora_bias must be one of: none, all, lora_only")
 
     if not args_cli.train_file:
         raise ValueError(
@@ -457,6 +528,16 @@ def main():
         report_to=args_cli.report_to,
     )
 
+    if args_cli.use_peft == 1:
+        model = apply_text_lora(model, args_cli, training_args.process_index)
+        asr_wrapper.model = model
+
+    callbacks = []
+    if args_cli.use_peft == 0:
+        callbacks.append(
+            MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)
+        )
+
     trainer = ASRMetricTrainer(
         model=model,
         args=training_args,
@@ -464,9 +545,7 @@ def main():
         eval_dataset=ds.get("validation", None),
         data_collator=collator,
         tokenizer=processor.tokenizer,
-        callbacks=[
-            MakeEveryCheckpointInferableCallback(base_model_path=args_cli.model_path)
-        ],
+        callbacks=callbacks,
         asr_wrapper=asr_wrapper,
         generation_batch_size=args_cli.eval_batch_size,
         eval_max_new_tokens=args_cli.eval_max_new_tokens,
